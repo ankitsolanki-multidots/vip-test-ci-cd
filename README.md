@@ -1,7 +1,7 @@
 # WordPress VIP Skeleton Application
 
 Welcome to WordPress VIP! This repository is a starting point for building your WordPress VIP application, including all the base directories.
-
+ 
 ## Guidebooks
 
 We recommend starting with one of the following WordPress VIP guidebooks:
