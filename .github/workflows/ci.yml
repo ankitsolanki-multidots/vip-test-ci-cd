@@ -1,12 +1,12 @@
 name: CI (VIP Build and Deploy)
 
 on:
-  push:
-    # REQUIRED: Prevent endless loops of deploy scripts by not building from a branch
-    # name that includes a `-built` suffix.
-    branches-ignore:
-      - "**-built"
-      - "**-built-**"
+  # push:
+  #   # REQUIRED: Prevent endless loops of deploy scripts by not building from a branch
+  #   # name that includes a `-built` suffix.
+  #   branches-ignore:
+  #     - "**-built"
+  #     - "**-built-**"
   workflow_dispatch:
 
 permissions:
