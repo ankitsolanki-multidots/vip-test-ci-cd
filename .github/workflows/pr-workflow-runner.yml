@@ -1,0 +1,284 @@
+# Posts a menu of runnable workflows on every pull request.
+# Collaborators comment `/run <workflow>` to start that workflow on the PR branch.
+#
+# Examples:
+#   /run ci.yml
+#   /run "CI (VIP Build and Deploy)"
+#   /run issue-screener.yml
+#
+# Only workflows that declare `workflow_dispatch` can be started this way.
+# Only users with write or admin permission on the repo can trigger runs.
+
+name: PR Workflow Runner
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created]
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  MENU_MARKER: "<!-- pr-workflow-runner-menu -->"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Job 1: Post / update the workflow menu on the PR
+  # ---------------------------------------------------------------------------
+  post-menu:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: read
+
+    steps:
+      - name: List dispatchable workflows and post PR menu
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const marker = process.env.MENU_MARKER;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const pr = context.payload.pull_request;
+            const branch = pr.head.ref;
+
+            const { data: workflowsData } = await github.rest.actions.listRepoWorkflows({
+              owner,
+              repo,
+              per_page: 100,
+            });
+
+            // Only show active workflows that support manual dispatch.
+            // Exclude this menu workflow itself.
+            const runnable = [];
+            for (const wf of workflowsData.workflows) {
+              if (wf.state !== 'active') continue;
+              if (wf.path.endsWith('pr-workflow-runner.yml')) continue;
+
+              const { data: file } = await github.rest.repos.getContent({
+                owner,
+                repo,
+                path: wf.path,
+                ref: pr.base.ref,
+              });
+              const content = Buffer.from(file.content, 'base64').toString('utf8');
+              if (!/\bworkflow_dispatch\s*:/.test(content)) continue;
+
+              const fileName = wf.path.split('/').pop();
+              runnable.push({ name: wf.name, fileName, path: wf.path });
+            }
+
+            runnable.sort((a, b) => a.name.localeCompare(b.name));
+
+            let body = `${marker}
+## Runnable workflows
+
+Branch: \`${branch}\`
+
+Comment one of the commands below on this PR to start that workflow **on this branch**.
+
+| Workflow | Run command |
+| --- | --- |
+`;
+
+            if (runnable.length === 0) {
+              body += `| _(none found)_ | Add \`workflow_dispatch:\` to a workflow to make it runnable |\n`;
+            } else {
+              for (const wf of runnable) {
+                body += `| ${wf.name} | \`/run ${wf.fileName}\` |\n`;
+              }
+            }
+
+            body += `
+---
+Only collaborators with **write** access can start workflows.
+You can also use the workflow display name, e.g. \`/run "${runnable[0]?.name || 'Workflow Name'}"\`.
+`;
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: pr.number,
+              per_page: 100,
+            });
+
+            const existing = comments.find(
+              (c) =>
+                c.user?.type === 'Bot' &&
+                typeof c.body === 'string' &&
+                c.body.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated menu comment #${existing.id}`);
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: pr.number,
+                body,
+              });
+              core.info(`Posted new menu comment on PR #${pr.number}`);
+            }
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Handle `/run <workflow>` comments on PRs
+  # ---------------------------------------------------------------------------
+  handle-run:
+    if: |
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request != null &&
+      startsWith(github.event.comment.body, '/run ')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: write
+
+    steps:
+      - name: Check commenter permissions
+        id: auth
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data: permission } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              username: context.payload.comment.user.login,
+            });
+
+            const level = permission.permission;
+            const allowed = level === 'admin' || level === 'write';
+            core.setOutput('allowed', allowed ? 'true' : 'false');
+            core.setOutput('level', level);
+
+            if (!allowed) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.issue.number,
+                body: `⚠️ @${context.payload.comment.user.login} needs **write** access to run workflows (current: \`${level}\`).`,
+              });
+            }
+
+      - name: Dispatch requested workflow on PR branch
+        if: steps.auth.outputs.allowed == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const issueNumber = context.payload.issue.number;
+            const commenter = context.payload.comment.user.login;
+
+            // Parse: /run ci.yml  OR  /run "CI (VIP Build and Deploy)"
+            const raw = context.payload.comment.body.trim();
+            const match = raw.match(/^\/run\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s*$/i);
+            if (!match) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `⚠️ Invalid command. Use \`/run <workflow-file>\` or \`/run "Workflow Name"\`.\n\nExample: \`/run ci.yml\``,
+              });
+              return;
+            }
+
+            const requested = (match[1] || match[2] || match[3]).trim();
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: issueNumber,
+            });
+            const branch = pr.head.ref;
+            const sha = pr.head.sha;
+
+            const { data: workflowsData } = await github.rest.actions.listRepoWorkflows({
+              owner,
+              repo,
+              per_page: 100,
+            });
+
+            const requestedLower = requested.toLowerCase();
+            const workflow = workflowsData.workflows.find((wf) => {
+              if (wf.state !== 'active') return false;
+              const fileName = wf.path.split('/').pop().toLowerCase();
+              return (
+                fileName === requestedLower ||
+                wf.name.toLowerCase() === requestedLower ||
+                wf.path.toLowerCase() === requestedLower ||
+                wf.path.toLowerCase() === `.github/workflows/${requestedLower}`
+              );
+            });
+
+            if (!workflow) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `⚠️ No workflow found matching \`${requested}\`.\n\nCheck the menu comment for valid \`/run\` commands.`,
+              });
+              return;
+            }
+
+            if (workflow.path.endsWith('pr-workflow-runner.yml')) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `⚠️ The PR Workflow Runner cannot start itself.`,
+              });
+              return;
+            }
+
+            // Confirm the workflow supports workflow_dispatch
+            const { data: file } = await github.rest.repos.getContent({
+              owner,
+              repo,
+              path: workflow.path,
+              ref: pr.base.ref,
+            });
+            const content = Buffer.from(file.content, 'base64').toString('utf8');
+            if (!/\bworkflow_dispatch\s*:/.test(content)) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `⚠️ **${workflow.name}** does not support manual runs.\n\nAdd \`workflow_dispatch:\` under \`on:\` in \`${workflow.path}\` first.`,
+              });
+              return;
+            }
+
+            try {
+              await github.rest.actions.createWorkflowDispatch({
+                owner,
+                repo,
+                workflow_id: workflow.id,
+                ref: branch,
+              });
+            } catch (error) {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                body: `❌ Failed to start **${workflow.name}** on \`${branch}\`.\n\n\`\`\`\n${error.message}\n\`\`\``,
+              });
+              throw error;
+            }
+
+            const actionsUrl = `https://github.com/${owner}/${repo}/actions/workflows/${workflow.path.split('/').pop()}`;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: `✅ @${commenter} started **${workflow.name}** on branch \`${branch}\` (@ ${sha.slice(0, 7)}).\n\n→ [View workflow runs](${actionsUrl})`,
+            });
