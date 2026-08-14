@@ -72,30 +72,35 @@ jobs:
 
             runnable.sort((a, b) => a.name.localeCompare(b.name));
 
-            let body = `${marker}
-## Runnable workflows
-
-Branch: \`${branch}\`
-
-Comment one of the commands below on this PR to start that workflow **on this branch**.
-
-| Workflow | Run command |
-| --- | --- |
-`;
+            const lines = [
+              marker,
+              '## Runnable workflows',
+              '',
+              `Branch: \`${branch}\``,
+              '',
+              'Comment one of the commands below on this PR to start that workflow **on this branch**.',
+              '',
+              '| Workflow | Run command |',
+              '| --- | --- |',
+            ];
 
             if (runnable.length === 0) {
-              body += `| _(none found)_ | Add \`workflow_dispatch:\` to a workflow to make it runnable |\n`;
+              lines.push('| _(none found)_ | Add `workflow_dispatch:` to a workflow to make it runnable |');
             } else {
               for (const wf of runnable) {
-                body += `| ${wf.name} | \`/run ${wf.fileName}\` |\n`;
+                lines.push(`| ${wf.name} | \`/run ${wf.fileName}\` |`);
               }
             }
 
-            body += `
----
-Only collaborators with **write** access can start workflows.
-You can also use the workflow display name, e.g. \`/run "${runnable[0]?.name || 'Workflow Name'}"\`.
-`;
+            const exampleName = runnable[0]?.name || 'Workflow Name';
+            lines.push(
+              '',
+              '---',
+              'Only collaborators with **write** access can start workflows.',
+              `You can also use the workflow display name, e.g. \`/run "${exampleName}"\`.`
+            );
+
+            const body = lines.join('\n');
 
             const { data: comments } = await github.rest.issues.listComments({
               owner,
